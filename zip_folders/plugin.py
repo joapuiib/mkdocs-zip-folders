@@ -5,6 +5,7 @@
 # GitHub: https://github.com/JakubAndrysek/mkdocs-typedoc
 # PyPI: https://pypi.org/project/mkdocs-typedoc/
 
+import fnmatch
 import os
 import zipfile
 import tarfile
@@ -31,11 +32,24 @@ class ZipFoldersPlugin(BasePlugin):
         ('formats', config_options.Type(list, default=['zip'])),
     )
 
+    @staticmethod
+    def _normalize_folder(entry):
+        if isinstance(entry, str):
+            return {'path': entry, 'include': [], 'exclude': []}
+        # entry is a dict: {folder_name: {include: [...], exclude: [...]}}
+        path = next(iter(entry))
+        cfg = entry[path] or {}
+        return {
+            'path': path,
+            'include': cfg.get('include', []),
+            'exclude': cfg.get('exclude', []),
+        }
+
     def on_files(self, files, config):
-        folders = self.config['folders']
         formats = self.config['formats']
 
-        for folder in folders:
+        for entry in self.config['folders']:
+            folder = self._normalize_folder(entry)['path']
             for format_type in formats:
                 if format_type == 'zip':
                     ext = '.zip'
@@ -53,10 +67,14 @@ class ZipFoldersPlugin(BasePlugin):
                 ))
 
     def on_post_build(self, config):
-        folders = self.config['folders']
         formats = self.config['formats']
 
-        for folder in folders:
+        for entry in self.config['folders']:
+            folder_cfg = self._normalize_folder(entry)
+            folder = folder_cfg['path']
+            include = folder_cfg['include']
+            exclude = folder_cfg['exclude']
+
             path = os.path.join(config['site_dir'], folder)
             if not os.path.exists(path):
                 log.warning(f"The folder {folder} does not exist.")
@@ -86,7 +104,8 @@ class ZipFoldersPlugin(BasePlugin):
                                      f"changed.")
                         continue
 
-                self.create_archive(path, format_type, self.config['debug'])
+                self.create_archive(path, format_type, self.config['debug'],
+                                    include=include, exclude=exclude)
 
                 # Compute and store new hash
                 with open(hash_path, 'w') as f:
@@ -95,16 +114,40 @@ class ZipFoldersPlugin(BasePlugin):
         return config
 
     @staticmethod
-    def create_archive(folder, format_type, debug=False):
+    def _file_matches(rel_path, patterns):
+        """Return True if rel_path matches any of the fnmatch patterns."""
+        basename = os.path.basename(rel_path)
+        for pattern in patterns:
+            if fnmatch.fnmatch(rel_path, pattern):
+                return True
+            if fnmatch.fnmatch(basename, pattern):
+                return True
+        return False
+
+    @staticmethod
+    def _should_include(rel_path, include, exclude):
+        if exclude and ZipFoldersPlugin._file_matches(rel_path, exclude):
+            return False
+        if include and not ZipFoldersPlugin._file_matches(rel_path, include):
+            return False
+        return True
+
+    @staticmethod
+    def create_archive(folder, format_type, debug=False, include=None,
+                       exclude=None):
+        include = include or []
+        exclude = exclude or []
         if format_type == 'zip':
-            ZipFoldersPlugin._create_zip(folder, debug)
+            ZipFoldersPlugin._create_zip(folder, debug, include, exclude)
         elif format_type == 'tar.gz':
-            ZipFoldersPlugin._create_tar_gz(folder, debug)
+            ZipFoldersPlugin._create_tar_gz(folder, debug, include, exclude)
         else:
             log.warning(f"Unsupported format: {format_type}")
 
     @staticmethod
-    def _create_zip(folder, debug=False):
+    def _create_zip(folder, debug=False, include=None, exclude=None):
+        include = include or []
+        exclude = exclude or []
         zipf = zipfile.ZipFile(f'{folder}.zip', 'w', zipfile.ZIP_DEFLATED)
         for dirpath, dirnames, filenames in os.walk(folder):
             for filename in filenames:
@@ -112,6 +155,9 @@ class ZipFoldersPlugin(BasePlugin):
                 relpath = os.path.relpath(dirpath, folder)
                 file_path = os.path.join(dirpath, filename)
                 arc_path = os.path.join(relpath, filename)
+                if not ZipFoldersPlugin._should_include(arc_path, include,
+                                                        exclude):
+                    continue
                 zipf.write(file_path, arcname=arc_path)
         zipf.close()
 
@@ -119,7 +165,9 @@ class ZipFoldersPlugin(BasePlugin):
             log.info(f"Zipped {folder} into {folder}.zip")
 
     @staticmethod
-    def _create_tar_gz(folder, debug=False):
+    def _create_tar_gz(folder, debug=False, include=None, exclude=None):
+        include = include or []
+        exclude = exclude or []
         tar_path = f'{folder}.tar.gz'
         with tarfile.open(tar_path, 'w:gz') as tar:
             for dirpath, dirnames, filenames in os.walk(folder):
@@ -127,6 +175,8 @@ class ZipFoldersPlugin(BasePlugin):
                     file_path = os.path.join(dirpath, filename)
                     # Create archive name relative to the folder
                     arcname = os.path.relpath(file_path, folder)
+                    if not ZipFoldersPlugin._should_include(arcname, include, exclude):
+                        continue
                     tar.add(file_path, arcname=arcname)
 
         if debug:
